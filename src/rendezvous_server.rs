@@ -38,11 +38,21 @@ use std::{
 };
 
 #[derive(Clone, Debug)]
+struct RelayServerInfo {
+    public_addr: String,
+    private_addr: String,
+    public_ip: IpAddr,
+    last_seen: Instant,
+}
+
+#[derive(Clone, Debug)]
 enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
     RelayServers0(String),
     RelayServers(RelayServers),
-    AddRelayServer(String, String),
+    AddRelayServer(String, RelayServerInfo),
+    RemoveRelayServer(String),
+    TouchRelayServer(String),
 }
 
 const REG_TIMEOUT: i64 = 30_000;
@@ -57,7 +67,11 @@ type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
+const RELAY_TTL_SECS: u64 = 600;
+const RELAY_CLEANUP_SECS: u64 = 60;
+const MAX_DYNAMIC_RELAYS: usize = 64;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+static RELAY_LOCAL_SPLIT: AtomicBool = AtomicBool::new(true);
 const MAX_RELAY_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
@@ -90,6 +104,186 @@ fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRel
         controlled_context: MessageField::none(),
         ..request
     }
+}
+
+fn format_addr(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            if octets[..10].iter().all(|b| *b == 0) && octets[10] == 0xff && octets[11] == 0xff
+            {
+                IpAddr::V4(Ipv4Addr::new(
+                    octets[12], octets[13], octets[14], octets[15],
+                ))
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    normalize_ip(a) == normalize_ip(b)
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.octets() == [255, 255, 255, 255]
+                || v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.octets()[..12].iter().all(|b| *b == 0)
+        }
+    }
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn relay_addr_for_peer(info: &RelayServerInfo, peer_ip: IpAddr, split: bool) -> String {
+    if split && !info.private_addr.is_empty() && same_ip(peer_ip, info.public_ip) {
+        info.private_addr.clone()
+    } else {
+        info.public_addr.clone()
+    }
+}
+
+fn select_relay_server(healthy: &[String], dynamic: &[String], rotation: usize) -> String {
+    let dynamic_healthy: Vec<&String> = healthy
+        .iter()
+        .filter(|addr| dynamic.iter().any(|d| d == *addr))
+        .collect();
+    if !dynamic_healthy.is_empty() {
+        return dynamic_healthy[rotation % dynamic_healthy.len()].clone();
+    }
+    if !healthy.is_empty() {
+        return healthy[rotation % healthy.len()].clone();
+    }
+    String::new()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_on(value: &str) -> bool {
+    matches!(
+        value.to_uppercase().as_str(),
+        "Y" | "YES" | "ON" | "1" | "TRUE"
+    )
+}
+
+fn upsert_relay(
+    map: &mut HashMap<String, RelayServerInfo>,
+    rs0: &mut RelayServers,
+    healthy: &mut RelayServers,
+    client_id: String,
+    info: RelayServerInfo,
+) -> (&'static str, Vec<(String, RelayServerInfo)>) {
+    if info.public_addr.is_empty() {
+        return ("ignored", Vec::new());
+    }
+    let is_new = !map.contains_key(&client_id);
+    let mut evicted = Vec::new();
+    while is_new && map.len() >= MAX_DYNAMIC_RELAYS {
+        let Some(oldest_id) = map
+            .iter()
+            .min_by_key(|(_, info)| info.last_seen)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        if let Some(oldest) = map.remove(&oldest_id) {
+            evicted.push((oldest_id, oldest));
+        }
+    }
+    let old = map.insert(client_id, info.clone());
+    let action = match &old {
+        None => "added",
+        Some(old) if old.public_addr != info.public_addr => "updated",
+        Some(_) => "refreshed",
+    };
+    let mut stale = Vec::new();
+    if let Some(old) = old {
+        stale.push(old);
+    }
+    stale.extend(evicted.iter().map(|(_, info)| info.clone()));
+    for stale in stale {
+        if stale.public_addr != info.public_addr
+            && !map
+                .values()
+                .any(|other| other.public_addr == stale.public_addr)
+        {
+            rs0.retain(|addr| addr != &stale.public_addr);
+            healthy.retain(|addr| addr != &stale.public_addr);
+        }
+    }
+    if !rs0.contains(&info.public_addr) {
+        rs0.push(info.public_addr.clone());
+    }
+    (action, evicted)
+}
+
+fn remove_stale_relay(
+    map: &mut HashMap<String, RelayServerInfo>,
+    rs0: &mut RelayServers,
+    healthy: &mut RelayServers,
+    client_id: &str,
+) -> Option<RelayServerInfo> {
+    {
+        let info = map.get(client_id)?;
+        if info.last_seen.elapsed().as_secs() < RELAY_TTL_SECS {
+            return None;
+        }
+    }
+    let info = map.remove(client_id)?;
+    if map
+        .values()
+        .any(|other| other.public_addr == info.public_addr)
+    {
+        return None;
+    }
+    rs0.retain(|addr| addr != &info.public_addr);
+    healthy.retain(|addr| addr != &info.public_addr);
+    Some(info)
 }
 
 // An online query for about 5000 ids is the largest message a client sends here.
@@ -154,7 +348,7 @@ pub struct RendezvousServer {
     tx: Sender,
     relay_servers: Arc<RelayServers>,
     relay_servers0: Arc<RelayServers>,
-    relay_servers_map: Arc<RwLock<HashMap<String, String>>>,
+    relay_servers_map: Arc<RwLock<HashMap<String, RelayServerInfo>>>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
 }
@@ -226,8 +420,8 @@ impl RendezvousServer {
         std::env::set_var("PORT_FOR_API", port.to_string());
         rs.parse_relay_servers(&get_arg("relay-servers"));
         // Start webhook HTTP server for Natter integration
-        let webhook_key = get_arg_or("webhook-key", get_arg("key"));
-        if webhook_key != "-" && !webhook_key.is_empty() {
+        let webhook_key = get_arg("webhook-key");
+        if webhook_key != "-" && webhook_key != "_" && !webhook_key.is_empty() {
             let wh_tx = tx.clone();
             tokio::spawn(async move {
                 start_webhook_server(wh_tx, webhook_key).await;
@@ -252,6 +446,19 @@ impl RendezvousServer {
         log::info!(
             "ALWAYS_USE_RELAY={}",
             if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
+                "Y"
+            } else {
+                "N"
+            }
+        );
+        let local_split = get_arg("RELAY_LOCAL_SPLIT");
+        RELAY_LOCAL_SPLIT.store(
+            local_split.is_empty() || parse_on(&local_split),
+            Ordering::SeqCst,
+        );
+        log::info!(
+            "RELAY_LOCAL_SPLIT={}",
+            if RELAY_LOCAL_SPLIT.load(Ordering::SeqCst) {
                 "Y"
             } else {
                 "N"
@@ -335,14 +542,34 @@ impl RendezvousServer {
         key: &str,
     ) -> LoopFailure {
         let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
+        let mut timer_cleanup_relay = interval(Duration::from_secs(RELAY_CLEANUP_SECS));
         loop {
             tokio::select! {
                 _ = timer_check_relay.tick() => {
-                    if self.relay_servers0.len() > 1 {
+                    if !self.relay_servers0.is_empty() {
                         let rs = self.relay_servers0.clone();
                         let tx = self.tx.clone();
                         tokio::spawn(async move {
                             check_relay_servers(rs, tx).await;
+                        });
+                    }
+                }
+                _ = timer_cleanup_relay.tick() => {
+                    let expired: Vec<(String, String)> = {
+                        let map = self.relay_servers_map.read().unwrap();
+                        map.iter()
+                            .filter(|(_, info)| info.last_seen.elapsed().as_secs() >= RELAY_TTL_SECS)
+                            .map(|(id, info)| (id.clone(), info.public_addr.clone()))
+                            .collect()
+                    };
+                    for (client_id, addr) in expired {
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            if check_relay_addr(&addr).await || check_relay_addr(&addr).await {
+                                tx.send(Data::TouchRelayServer(client_id)).ok();
+                            } else {
+                                tx.send(Data::RemoveRelayServer(client_id)).ok();
+                            }
                         });
                     }
                 }
@@ -351,32 +578,9 @@ impl RendezvousServer {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
-                        Data::AddRelayServer(client_id, addr) => {
-                            let mut map = self.relay_servers_map.write().unwrap();
-                            let old = map.insert(client_id.clone(), addr.clone());
-
-                            let mut rs0 = (*self.relay_servers0).clone();
-                            if let Some(ref old_addr) = old {
-                                if old_addr != &addr {
-                                    let same_used_by_other = map
-                                        .iter()
-                                        .any(|(k, v)| k != &client_id && v == old_addr);
-                                    if !same_used_by_other {
-                                        if let Some(pos) = rs0.iter().position(|x| x == old_addr) {
-                                            rs0.remove(pos);
-                                        }
-                                    }
-                                }
-                            }
-                            if !rs0.contains(&addr) {
-                                rs0.push(addr.clone());
-                            }
-                            drop(map);
-                            self.relay_servers0 = Arc::new(rs0);
-                            self.relay_servers = self.relay_servers0.clone();
-                            log::info!("Webhook: relay server {} {} from client={}",
-                                addr, if old.as_ref().map_or(true, |o| o != &addr) { if old.is_some() { "updated" } else { "added" } } else { "refreshed" }, client_id);
-                        }
+                        Data::AddRelayServer(client_id, info) => { self.add_relay_server(client_id, info); }
+                        Data::RemoveRelayServer(client_id) => { self.remove_relay_server(&client_id); }
+                        Data::TouchRelayServer(client_id) => { self.touch_relay_server(&client_id); }
                     }
                 }
                 res = socket.next() => {
@@ -644,9 +848,12 @@ impl RendezvousServer {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
-                        let mut msg_out = RendezvousMessage::new();
-                        msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
+                        let mut request = relay_request_for_peer(rf, addr);
+                        request.relay_server = self
+                            .relay_addr_for_peer_from_any(&request.relay_server, peer_addr.ip());
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_request_relay(request);
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
                     }
                     return true;
@@ -674,6 +881,8 @@ impl RendezvousServer {
                         } else if rr.relay_server == self.inner.local_ip {
                             rr.relay_server = self.get_relay_server(addr.ip(), addr_b.ip());
                         }
+                        rr.relay_server =
+                            self.relay_addr_for_peer_from_any(&rr.relay_server, addr_b.ip());
                     }
                     msg_out.set_relay_response(rr);
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
@@ -778,7 +987,7 @@ impl RendezvousServer {
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
-            relay_server: phs.relay_server.clone(),
+            relay_server: self.relay_addr_for_peer_from_any(&phs.relay_server, addr_a.ip()),
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -812,7 +1021,7 @@ impl RendezvousServer {
         let mut p = PunchHoleResponse {
             socket_addr: la.local_addr.clone(),
             pk: self.get_pk(&la.version, la.id).await,
-            relay_server: la.relay_server,
+            relay_server: self.relay_addr_for_peer_from_any(&la.relay_server, addr_a.ip()),
             ..Default::default()
         };
         p.set_is_local(true);
@@ -882,6 +1091,7 @@ impl RendezvousServer {
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
+            relay_server = self.relay_addr_for_peer_from_any(&relay_server, peer_addr.ip());
             let same_intranet: bool = !ws
                 && (peer_is_lan && is_lan || {
                     match (peer_addr, addr) {
@@ -1059,19 +1269,100 @@ impl RendezvousServer {
     }
 
     fn parse_relay_servers(&mut self, relay_servers: &str) {
-        let rs = get_servers(relay_servers, "relay-servers");
+        let mut rs = get_servers(relay_servers, "relay-servers");
+        let static_rs = rs.clone();
+        let map = self.relay_servers_map.read().unwrap();
+        for info in map.values() {
+            if !rs.contains(&info.public_addr) {
+                rs.push(info.public_addr.clone());
+            }
+        }
+        drop(map);
         self.relay_servers0 = Arc::new(rs);
-        self.relay_servers = self.relay_servers0.clone();
+        self.relay_servers = Arc::new(static_rs);
+    }
+
+    fn add_relay_server(&mut self, client_id: String, mut info: RelayServerInfo) {
+        info.last_seen = Instant::now();
+        let public_addr = info.public_addr.clone();
+        let mut map = self.relay_servers_map.write().unwrap();
+        let mut rs0 = (*self.relay_servers0).clone();
+        let mut healthy = (*self.relay_servers).clone();
+        let (action, evicted) =
+            upsert_relay(&mut *map, &mut rs0, &mut healthy, client_id.clone(), info);
+        drop(map);
+        self.relay_servers0 = Arc::new(rs0);
+        self.relay_servers = Arc::new(healthy);
+        for (oldest_id, oldest) in evicted {
+            log::warn!(
+                "Webhook: evicting oldest relay client={} addr={}",
+                oldest_id,
+                oldest.public_addr
+            );
+        }
+        if action != "ignored" {
+            log::info!(
+                "Webhook: relay server {} {} from client={}",
+                public_addr,
+                action,
+                client_id
+            );
+        }
+    }
+
+    fn remove_relay_server(&mut self, client_id: &str) {
+        let mut map = self.relay_servers_map.write().unwrap();
+        let mut rs0 = (*self.relay_servers0).clone();
+        let mut healthy = (*self.relay_servers).clone();
+        let removed = remove_stale_relay(&mut *map, &mut rs0, &mut healthy, client_id);
+        drop(map);
+        if let Some(info) = removed {
+            self.relay_servers0 = Arc::new(rs0);
+            self.relay_servers = Arc::new(healthy);
+            log::warn!(
+                "Webhook: removed stale relay client={} addr={}",
+                client_id,
+                info.public_addr
+            );
+        }
+    }
+
+    fn touch_relay_server(&mut self, client_id: &str) {
+        let mut map = self.relay_servers_map.write().unwrap();
+        if let Some(info) = map.get_mut(client_id) {
+            info.last_seen = Instant::now();
+        }
+    }
+
+    fn relay_addr_for_peer_from_any(&self, relay_addr: &str, peer_ip: IpAddr) -> String {
+        if relay_addr.is_empty() {
+            return String::new();
+        }
+        let split = RELAY_LOCAL_SPLIT.load(Ordering::SeqCst);
+        let map = self.relay_servers_map.read().unwrap();
+        match map.values().find(|info| {
+            info.public_addr == relay_addr
+                || (!info.private_addr.is_empty() && info.private_addr == relay_addr)
+        }) {
+            Some(info) => relay_addr_for_peer(info, peer_ip, split),
+            None => relay_addr.to_owned(),
+        }
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        if self.relay_servers.is_empty() {
-            return "".to_owned();
-        } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
-        }
-        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+        let dynamic: Vec<String> = self
+            .relay_servers_map
+            .read()
+            .unwrap()
+            .values()
+            .map(|info| info.public_addr.clone())
+            .collect();
+        let healthy = self.relay_servers.as_ref().as_slice();
+        select_relay_server(
+            healthy,
+            &dynamic,
+            ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst),
+        )
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1082,13 +1373,14 @@ impl RendezvousServer {
         match fds.next() {
             Some("h") => {
                 res = format!(
-                    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                     "relay-servers(rs) <separated by ,>",
                     "reload-geo(rg)",
                     "ip-blocker(ib) [<ip>|<number>] [-]",
                     "ip-changes(ic) [<id>|<number>] [-]",
                     "punch-requests(pr) [<number>] [-]",
                     "always-use-relay(aur)",
+                    "local-split(lsplit) [Y|N]",
                     "test-geo(tg) <ip1> <ip2>"
                 )
             }
@@ -1212,7 +1504,6 @@ impl RendezvousServer {
                     } else {
                         ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
                     }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
                     let _ = writeln!(
                         res,
@@ -1220,6 +1511,20 @@ impl RendezvousServer {
                         ALWAYS_USE_RELAY.load(Ordering::SeqCst)
                     );
                 }
+            }
+            Some("local-split" | "lsplit") => {
+                if let Some(v) = fds.next() {
+                    RELAY_LOCAL_SPLIT.store(parse_on(v), Ordering::SeqCst);
+                }
+                let _ = writeln!(
+                    res,
+                    "local-split: {}",
+                    if RELAY_LOCAL_SPLIT.load(Ordering::SeqCst) {
+                        "Y"
+                    } else {
+                        "N"
+                    }
+                );
             }
             Some("test-geo" | "tg") => {
                 if let Some(rs) = fds.next() {
@@ -1438,21 +1743,25 @@ impl RendezvousServer {
     }
 }
 
+async fn check_relay_addr(addr: &str) -> bool {
+    let host = if addr.contains(':') {
+        addr.to_owned()
+    } else {
+        format!("{}:{}", addr, config::RELAY_PORT)
+    };
+    FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
+        .await
+        .is_ok()
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
     for x in rs0.iter() {
-        let mut host = x.to_owned();
-        if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
-        }
         let rs = rs.clone();
         let x = x.clone();
         futs.push(tokio::spawn(async move {
-            if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok()
-            {
+            if check_relay_addr(&x).await {
                 rs.lock().await.push(x);
             }
         }));
@@ -1460,9 +1769,7 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     join_all(futs).await;
     log::debug!("check_relay_servers");
     let rs = std::mem::take(&mut *rs.lock().await);
-    if !rs.is_empty() {
-        tx.send(Data::RelayServers(rs)).ok();
-    }
+    tx.send(Data::RelayServers(rs)).ok();
 }
 
 // temp solution to solve udp socket failure
@@ -1578,7 +1885,11 @@ async fn webhook_handler(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    if (now - payload.timestamp).abs() > 60 {
+    let skew = now
+        .checked_sub(payload.timestamp)
+        .and_then(|v| v.checked_abs())
+        .unwrap_or(i64::MAX);
+    if skew > 60 {
         log::warn!("Webhook: stale timestamp from client={}", payload.client_id);
         return StatusCode::UNAUTHORIZED;
     }
@@ -1598,7 +1909,7 @@ async fn webhook_handler(
         mac.update(msg.as_bytes());
         base64::encode(&mac.finalize().into_bytes())
     };
-    if payload.signature != expected {
+    if !constant_time_eq(payload.signature.as_bytes(), expected.as_bytes()) {
         log::warn!(
             "Webhook: signature mismatch client={} ip={}",
             payload.client_id,
@@ -1606,16 +1917,54 @@ async fn webhook_handler(
         );
         return StatusCode::UNAUTHORIZED;
     }
-    let relay_addr = if payload.public_ip.contains(':') {
-        format!("[{}]:{}", payload.public_ip, payload.public_port)
-    } else {
-        format!("{}:{}", payload.public_ip, payload.public_port)
+    if payload.client_id.is_empty() || payload.public_port == 0 {
+        return StatusCode::BAD_REQUEST;
+    }
+    let public_ip: IpAddr = match payload.public_ip.parse() {
+        Ok(ip) => normalize_ip(ip),
+        Err(_) => {
+            log::warn!("Webhook: invalid public_ip from client={}", payload.client_id);
+            return StatusCode::BAD_REQUEST;
+        }
+    };
+    if is_non_public_ip(public_ip) {
+        log::warn!(
+            "Webhook: non-public public_ip {} from client={}",
+            public_ip,
+            payload.client_id
+        );
+        return StatusCode::BAD_REQUEST;
+    }
+    let private_addr = match payload.private_ip.parse::<IpAddr>().map(normalize_ip) {
+        Ok(private_ip)
+            if payload.private_port > 0
+                && private_ip != public_ip
+                && is_private_or_local_ip(private_ip) =>
+        {
+            format_addr(private_ip, payload.private_port)
+        }
+        _ => String::new(),
+    };
+    let info = RelayServerInfo {
+        public_addr: format_addr(public_ip, payload.public_port),
+        private_addr,
+        public_ip,
+        last_seen: Instant::now(),
     };
     let client_id = payload.client_id.clone();
-    if state.tx.send(Data::AddRelayServer(client_id, relay_addr.clone())).is_err() {
+    if state.tx.send(Data::AddRelayServer(client_id, info.clone())).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
-    log::info!("Webhook: relay request {} from client={}", relay_addr, payload.client_id);
+    log::info!(
+        "Webhook: relay request {} private={} from client={}",
+        info.public_addr,
+        if info.private_addr.is_empty() {
+            "-"
+        } else {
+            info.private_addr.as_str()
+        },
+        payload.client_id
+    );
     StatusCode::OK
 }
 
@@ -1739,5 +2088,169 @@ mod tests {
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
         }
+    }
+
+    fn relay_info(addr: &str) -> RelayServerInfo {
+        RelayServerInfo {
+            public_addr: addr.to_owned(),
+            private_addr: String::new(),
+            public_ip: "203.0.113.9".parse().unwrap(),
+            last_seen: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn relay_selection_prefers_dynamic_and_falls_back_to_static() {
+        let dynamic = vec!["dynamic.example:31117".to_owned()];
+        let healthy = vec![
+            "static.example:31117".to_owned(),
+            "dynamic.example:31117".to_owned(),
+        ];
+        assert_eq!(
+            select_relay_server(&healthy, &dynamic, 0),
+            "dynamic.example:31117"
+        );
+        assert_eq!(
+            select_relay_server(&["static.example:31117".to_owned()], &dynamic, 0),
+            "static.example:31117"
+        );
+        assert_eq!(select_relay_server(&[], &dynamic, 0), "");
+    }
+
+    #[test]
+    fn split_uses_private_address_only_for_same_public_ip() {
+        let mut info = relay_info("203.0.113.9:31117");
+        info.private_addr = "192.168.1.20:31117".to_owned();
+        let same: IpAddr = "203.0.113.9".parse().unwrap();
+        let other: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(relay_addr_for_peer(&info, same, true), "192.168.1.20:31117");
+        assert_eq!(relay_addr_for_peer(&info, other, true), "203.0.113.9:31117");
+        assert_eq!(relay_addr_for_peer(&info, same, false), "203.0.113.9:31117");
+        info.private_addr.clear();
+        assert_eq!(relay_addr_for_peer(&info, same, true), "203.0.113.9:31117");
+        assert!(same_ip(
+            "::ffff:203.0.113.9".parse().unwrap(),
+            "203.0.113.9".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn webhook_helpers_validate_and_format_addresses() {
+        assert_eq!(
+            format_addr("203.0.113.9".parse().unwrap(), 31117),
+            "203.0.113.9:31117"
+        );
+        assert_eq!(
+            format_addr("2001:db8::1".parse().unwrap(), 31117),
+            "[2001:db8::1]:31117"
+        );
+        assert!(constant_time_eq(b"signature", b"signature"));
+        assert!(!constant_time_eq(b"signature", b"signaturf"));
+        assert!(!constant_time_eq(b"signature", b"signature!"));
+        assert!(is_non_public_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_non_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("::1".parse().unwrap()));
+        assert!(is_non_public_ip("::1.2.3.4".parse().unwrap()));
+        assert!(!is_non_public_ip("203.0.113.9".parse().unwrap()));
+        assert!(is_private_or_local_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_private_or_local_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_private_or_local_ip("203.0.113.9".parse().unwrap()));
+        assert!(normalize_ip("::1".parse().unwrap()).is_loopback());
+        assert!(parse_on("Y"));
+        assert!(parse_on("on"));
+        assert!(!parse_on("N"));
+        assert!(!parse_on("disable"));
+    }
+
+    #[test]
+    fn same_client_new_port_replaces_old_entry() {
+        let mut map = HashMap::new();
+        let mut rs0 = Vec::new();
+        let mut healthy = vec!["203.0.113.9:31117".to_owned()];
+        upsert_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-a".to_owned(),
+            relay_info("203.0.113.9:31117"),
+        );
+        upsert_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-a".to_owned(),
+            relay_info("203.0.113.9:31118"),
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["client-a"].public_addr, "203.0.113.9:31118");
+        assert_eq!(rs0, vec!["203.0.113.9:31118".to_owned()]);
+        assert!(healthy.is_empty());
+    }
+
+    #[test]
+    fn dynamic_relay_count_is_capped() {
+        let mut map = HashMap::new();
+        let mut rs0 = Vec::new();
+        let mut healthy = Vec::new();
+        for i in 0..(MAX_DYNAMIC_RELAYS + 1) {
+            upsert_relay(
+                &mut map,
+                &mut rs0,
+                &mut healthy,
+                format!("client-{i}"),
+                relay_info(&format!("203.0.113.9:{}", 30000 + i)),
+            );
+        }
+        assert_eq!(map.len(), MAX_DYNAMIC_RELAYS);
+        assert_eq!(rs0.len(), MAX_DYNAMIC_RELAYS);
+    }
+
+    #[test]
+    fn stale_relay_is_removed_and_shared_address_is_kept() {
+        let mut map = HashMap::new();
+        let mut rs0 = Vec::new();
+        let mut healthy = Vec::new();
+        upsert_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-a".to_owned(),
+            relay_info("203.0.113.9:31117"),
+        );
+        upsert_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-b".to_owned(),
+            relay_info("203.0.113.9:31117"),
+        );
+        {
+            let info = map.get_mut("client-a").unwrap();
+            info.last_seen = Instant::now() - Duration::from_secs(RELAY_TTL_SECS + 1);
+        }
+        assert!(remove_stale_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-a"
+        )
+        .is_none());
+        assert!(!map.contains_key("client-a"));
+        assert!(map.contains_key("client-b"));
+        assert_eq!(rs0, vec!["203.0.113.9:31117".to_owned()]);
+
+        {
+            let info = map.get_mut("client-b").unwrap();
+            info.last_seen = Instant::now() - Duration::from_secs(RELAY_TTL_SECS + 1);
+        }
+        assert!(remove_stale_relay(
+            &mut map,
+            &mut rs0,
+            &mut healthy,
+            "client-b"
+        )
+        .is_some());
+        assert!(map.is_empty());
+        assert!(rs0.is_empty());
     }
 }
