@@ -184,8 +184,9 @@ by `hbbs`/`hbbr` directly:
 
 | Variable | Default | Description |
 |---|---|---|
-| `RELAY` | `relay.example.com` | Passed to `hbbs` as `-r $RELAY` (your public address). |
+| `RELAY` | `relay.example.com` | If non-empty, passed to `hbbs` as `-r $RELAY` (your public address). Empty means no `-r` argument is passed. |
 | `ENCRYPTED_ONLY` | `0` | `1` adds `-k _` to both servers. This is redundant for `hbbs`, whose default is `-`, and opts `hbbr` into key validation instead of its intentional empty default. |
+| `HBBS_ONLY` | `0` | `1` starts only `hbbs`; the `hbbr` service is held back so the container can act as a rendezvous-only node. |
 | `KEY_PUB` | *(unset)* | If set, written to `/data/id_ed25519.pub` on first start. |
 | `KEY_PRIV` | *(unset)* | If set, written to `/data/id_ed25519` on first start. Provide **both** `KEY_PUB` and `KEY_PRIV`, or neither. |
 
@@ -193,7 +194,7 @@ Any variable from the tables above can also be passed straight through the
 container's environment (e.g. `-e ALWAYS_USE_RELAY=Y`, `-e RUST_LOG=debug`).
 
 The classic scratch image (`rustdesk/rustdesk-server`) contains only the
-binaries and does **not** implement `RELAY`, `ENCRYPTED_ONLY`, `KEY_PUB`, or
+binaries and does **not** implement `RELAY`, `ENCRYPTED_ONLY`, `HBBS_ONLY`, `KEY_PUB`, or
 `KEY_PRIV`; those variables are ignored by that image.
 
 ---

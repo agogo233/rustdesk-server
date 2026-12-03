@@ -238,3 +238,47 @@ jobs:
           package-type: container
           min-versions-to-keep: 2
           delete-only-untagged-versions: 'true'
+
+  docker-s6-baseline:
+    name: Docker push (s6 baseline)
+    needs: build-baseline
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries-linux-amd64-baseline
+          path: docker/rootfs/usr/bin
+
+      - run: chmod -v a+x docker/rootfs/usr/bin/*
+
+      - name: Set lowercase image name
+        run: |
+          LOWER_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "LOWER_NAME=$LOWER_NAME" >> $GITHUB_ENV
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./docker
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ env.LOWER_NAME }}:latest-s6-baseline
+          provenance: false
+
+      - name: Show Docker image size
+        run: |
+          docker images ghcr.io/${{ env.LOWER_NAME }}:latest-s6-baseline --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"

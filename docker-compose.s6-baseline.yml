@@ -1,0 +1,23 @@
+version: '3'
+
+services:
+  hbbs:
+    container_name: hbbs
+    image: ghcr.io/agogo233/rustdesk-server:latest-s6-baseline
+    ports:
+      - 31115:31115
+      - 31116:31116
+      - 31116:31116/udp
+      - 31118:31118
+    environment:
+      - RELAY=
+      - HBBS_ONLY=1
+      - ENCRYPTED_ONLY=1
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
