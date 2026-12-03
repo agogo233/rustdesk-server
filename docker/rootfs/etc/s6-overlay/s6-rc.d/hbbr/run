@@ -1,6 +1,16 @@
 #!/command/with-contenv sh
 cd /data
+if [ "${HBBS_ONLY:-0}" = "1" ] && [ "${HBBR_ONLY:-0}" = "1" ]; then
+  echo "HBBS_ONLY and HBBR_ONLY are mutually exclusive" >&2
+  /run/s6/basedir/bin/halt
+  exit 1
+fi
 [ "${HBBS_ONLY:-0}" = "1" ] && exec sleep 2147483647
-PARAMS=
-[ "${ENCRYPTED_ONLY}" = "1" ] && PARAMS="-k _"
-/usr/bin/hbbr $PARAMS
+set -- /usr/bin/hbbr
+if [ -n "$RELAY_KEY" ]; then
+  set -- "$@" -k "$RELAY_KEY"
+elif [ "${ENCRYPTED_ONLY:-0}" = "1" ]; then
+  set -- "$@" -k _
+fi
+[ -n "$RELAY_PORT" ] && set -- "$@" -p "$RELAY_PORT"
+exec "$@"

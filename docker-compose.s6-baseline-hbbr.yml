@@ -1,0 +1,21 @@
+version: '3'
+
+services:
+  hbbr:
+    image: ghcr.io/agogo233/rustdesk-server:latest-s6-baseline
+    container_name: hbbr
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - HBBR_ONLY=1
+      # must match the hbbs-side key (./data/id_ed25519.pub or base64 secret)
+      - RELAY_KEY=XXXX
+      - RELAY_PORT=21117
+    volumes:
+      - ./rustdesk-data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

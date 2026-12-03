@@ -178,8 +178,9 @@ image, the working directory is `/data`.
 
 ## Docker image variables
 
-The supervisor image (`rustdesk/rustdesk-server-s6`) starts both binaries with
-s6 and adds a few convenience variables handled by its service scripts, **not**
+The supervisor image (`rustdesk/rustdesk-server-s6`) starts both binaries by
+default (`HBBS_ONLY`/`HBBR_ONLY` limit it to one) with s6 and adds a few
+convenience variables handled by its service scripts, **not**
 by `hbbs`/`hbbr` directly:
 
 | Variable | Default | Description |
@@ -187,6 +188,9 @@ by `hbbs`/`hbbr` directly:
 | `RELAY` | `relay.example.com` | If non-empty, passed to `hbbs` as `-r $RELAY` (your public address). Empty means no `-r` argument is passed. |
 | `ENCRYPTED_ONLY` | `0` | `1` adds `-k _` to both servers. This is redundant for `hbbs`, whose default is `-`, and opts `hbbr` into key validation instead of its intentional empty default. |
 | `HBBS_ONLY` | `0` | `1` starts only `hbbs`; the `hbbr` service is held back so the container can act as a rendezvous-only node. |
+| `HBBR_ONLY` | `0` | `1` starts only `hbbr`; the `hbbs` service is held back so the container can act as a relay-only node. Mutually exclusive with `HBBS_ONLY`. |
+| `RELAY_KEY` | *(empty)* | Passed to `hbbr` as `-k $RELAY_KEY` (custom relay key). Takes precedence over `ENCRYPTED_ONLY`. |
+| `RELAY_PORT` | *(empty)* | Passed to `hbbr` as `-p $RELAY_PORT` (relay listen port). |
 | `KEY_PUB` | *(unset)* | If set, written to `/data/id_ed25519.pub` on first start. |
 | `KEY_PRIV` | *(unset)* | If set, written to `/data/id_ed25519` on first start. Provide **both** `KEY_PUB` and `KEY_PRIV`, or neither. |
 
@@ -194,8 +198,9 @@ Any variable from the tables above can also be passed straight through the
 container's environment (e.g. `-e ALWAYS_USE_RELAY=Y`, `-e RUST_LOG=debug`).
 
 The classic scratch image (`rustdesk/rustdesk-server`) contains only the
-binaries and does **not** implement `RELAY`, `ENCRYPTED_ONLY`, `HBBS_ONLY`, `KEY_PUB`, or
-`KEY_PRIV`; those variables are ignored by that image.
+binaries and does **not** implement `RELAY`, `ENCRYPTED_ONLY`, `HBBS_ONLY`,
+`HBBR_ONLY`, `RELAY_KEY`, `RELAY_PORT`, `KEY_PUB`, or `KEY_PRIV`; those
+variables are ignored by that image.
 
 ---
 
